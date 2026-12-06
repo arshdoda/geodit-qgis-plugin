@@ -36,8 +36,8 @@ become snake_case — and names them in its docstring:
 Ported from geodit-ui 2b0e16c (2026-09-29), plus these fixes of its
 answer-runtime audit (``docs/audit/answer-runtime.md``): c5afea2 (PR 1, 2, 4 and
 7, and round 2), 8ec66fa (RUNTIME-14), d32e21d (RUNTIME-16), daae238
-(RUNTIME-17 and 18) and f050524 (RUNTIME-21). One reading follows api-v2
-rather than the web: ``unique_value_own`` reads a blank or hex Starting Value
-as none (the audit's RUNTIME-17 and 18 note). When the web runtime changes,
-port the change here too; the unit tests carry the web's own test cases.
+(RUNTIME-17 and 18), 10b65b2 (a blank or hex Starting Value is none, as
+api-v2 reads it: RUNTIME-18) and f050524 (RUNTIME-21). When the web runtime
+changes, port the change here too; the unit tests carry the web's own test
+cases.
 """

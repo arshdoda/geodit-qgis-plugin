@@ -2,8 +2,9 @@
 
 A QGIS plugin for editing a Geodit survey area on the desktop. It signs you in to Geodit and shows your
 **map-based projects**. When you open one, it downloads the project's layers — only the features inside the
-**survey area assigned to you** — into local GeoPackages. You edit them with any QGIS tool, and the plugin keeps
-them **in sync with the server automatically**.
+**survey area assigned to you**, or, for the project owner, inside **all its survey areas** — into local
+GeoPackages. You edit them with any QGIS tool, and the plugin keeps them **in sync with the server
+automatically**.
 
 **Who can use it:** project **Owners, Admins and Editors**. Supervisors, Surveyors and Clients use the Geodit
 Android app or the web; the server refuses their QGIS sign-in.
@@ -44,9 +45,10 @@ them as soon as they're released, also add the Geodit plugin repository: **Setti
    assigned to you** is listed, marked in orange, but can't be opened — QGIS would have nothing to download;
    clicking it says so. If you can edit the survey area (Settings → Web access → Map → Survey area), assign
    yourself an area on the web Map page (Assign area); otherwise ask the project owner, or anyone who can edit
-   the survey area. Then refresh the list. The project appears as a group **Geodit – <project>** with:
-   - **Survey area (assigned to you)**: read-only; orange = pending, green = completed. The map moves to it the
-     first time it appears;
+   the survey area. Then refresh the list. The project's **owner** can instead click it and choose **Open with
+   all areas** (see *All areas* below). The project appears as a group **Geodit – <project>** with:
+   - **Survey area (assigned to you)** — **Survey area (all areas)** with All areas on: read-only; orange =
+     pending, green = completed. The map moves to it the first time it appears;
    - one editable layer per server layer. Each layer shows up as soon as it has downloaded (the first download
      can take a while on large layers).
 4. **Edit** with any QGIS tool, then **Save Layer Edits**. Saved edits upload a few seconds later. Changes made on
@@ -54,6 +56,13 @@ them as soon as they're released, also add the Geodit plugin repository: **Setti
    **Sync now**. With **Sync automatically** off, nothing uploads or downloads until you click **Sync now**.
    **‹ Projects** stops syncing the project and goes back to the list; its layers stay in your QGIS project, and
    syncing resumes when you open it again.
+   - **All areas** (project owners): beside **Data**, the owner of a project has an **All areas** button. Click
+     it and confirm, and QGIS downloads every survey-area polygon of the project, assigned to you or not, with the
+     features in them, and keeps them in sync, edits included, until you click it again. Switched back, features
+     outside your own areas leave QGIS once any edits you made to them have uploaded; features you added or moved
+     outside your areas stay, and wait to upload until you sync all areas again. With no area assigned to you,
+     switching back turns the layers read-only. The choice is kept for each project. The button appears once the
+     Geodit server offers it; until then everyone, owners included, syncs only the areas assigned to them.
 5. **Open a feature's data**, the survey response linked to it, as with the web map's **Data** tool. Click
    **Data** in the Geodit panel, then click a feature on a Geodit layer: its form opens in a separate
    **Feature form** window, which you can move, resize or maximise (it keeps its size). While Data is on, the panel
@@ -95,6 +104,7 @@ them as soon as they're released, also add the Geodit plugin repository: **Setti
   rule that decides which features download. Draw or move a feature entirely outside it and QGIS shows an error
   right away; the feature is held back and listed under *Needs attention* (click it to zoom to it). This applies
   to everyone, as in the Android app — the team "off-site" permission only lifts the app's GPS-tolerance check.
+  With **All areas** on, any of the project's survey areas counts.
 - **If your survey area is unassigned while the project is open**, the project stays open with a warning: the
   layers become read-only, nothing new downloads, and changes you had already saved still upload. Once you go
   back to the project list it can't be opened again until an area is assigned to you.
@@ -133,7 +143,8 @@ them as soon as they're released, also add the Geodit plugin repository: **Setti
 - **You need an assigned area.** Everyone — owners, admins and editors included — syncs only the survey-area
   polygons assigned to them, and can't open a project without one. If you can edit the survey area
   (Settings → Web access → Map → Survey area), assign yourself an area on the web Map page (Assign area); otherwise
-  ask the project owner, or anyone who can edit the survey area.
+  ask the project owner, or anyone who can edit the survey area. The one exception is the project owner's
+  **All areas**, once the Geodit server offers it.
 - **One project at a time.** Only one project syncs at a time per QGIS window.
 
 Local data lives under QGIS's app-data folder: `geodit/<server>/<user>/<project>/` — `project.gpkg` (your

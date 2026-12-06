@@ -8,6 +8,10 @@ are all older than the layer's watermark. Polygons this layer was already
 drained for keep the cheap incremental watermark; polygons never drained go
 out with no watermark (a full fetch of just those). The server takes at most
 50 polygon ids per request, so each bucket is chunked.
+
+The owner syncing all areas (api-v2 ``scope=all``) may leave the ids out:
+every polygon of the survey area, in one drain per layer
+(``all_areas_fetch_plan``).
 """
 
 from __future__ import annotations
@@ -20,7 +24,8 @@ MAX_GEOM_IDS_PER_REQUEST = 50
 
 @dataclass(frozen=True)
 class FeatListFetch:
-    geom_ids: Tuple[int, ...]
+    # ``None`` = every polygon of the survey area (all areas only).
+    geom_ids: Optional[Tuple[int, ...]]
     # ``None`` = time-agnostic full fetch (sent as ``last_fetched=0``).
     last_fetched: Optional[int]
 
@@ -51,3 +56,25 @@ def feat_list_fetch_plan(
         if fresh:
             buckets.append((fresh, None))
     return [FeatListFetch(tuple(part), watermark) for ids, watermark in buckets for part in _chunks(ids, chunk)]
+
+
+def all_areas_fetch_plan(
+    all_geom_ids: Iterable[int],
+    drained_geom_ids: Set[int],
+    last_fetched: Optional[int],
+    *,
+    chunk: int = MAX_GEOM_IDS_PER_REQUEST,
+) -> List[FeatListFetch]:
+    """The same plan with every polygon synced: one drain with the ids left
+    out at the watermark, plus a full fetch of the polygons never drained
+    (chunked). No watermark yet, or more than half the polygons new: one full
+    drain of everything is cheaper than many chunked ones."""
+    ids = list(dict.fromkeys(int(g) for g in all_geom_ids))
+    if not ids:
+        return []
+    fresh = [g for g in ids if g not in drained_geom_ids]
+    if last_fetched is None or 2 * len(fresh) > len(ids):
+        return [FeatListFetch(None, None)]
+    plan = [FeatListFetch(None, last_fetched)]
+    plan += [FeatListFetch(tuple(part), None) for part in _chunks(fresh, chunk)]
+    return plan

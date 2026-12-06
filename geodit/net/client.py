@@ -292,13 +292,24 @@ class ApiClient:
     def shp_list(self, proj_id: int) -> dict:
         return self.call("GET", f"map/{proj_id}/mobile/shp-list") or {}
 
-    def sa_feat_page(self, proj_id: int, survey_area_id: int, cursor: Optional[str] = None, feedback=None) -> Page:
-        data = self.call(
-            "GET",
-            f"map/{proj_id}/mobile/sa-feat-list",
-            params={"survey_area_id": survey_area_id, "last_fetched": 0, "cursor": cursor},
-            feedback=feedback,
-        )
+    def sa_feat_page(
+        self,
+        proj_id: int,
+        survey_area_id: int,
+        cursor: Optional[str] = None,
+        feedback=None,
+        *,
+        all_areas: bool = False,
+        last_fetched: int = 0,
+    ) -> Page:
+        """The polygons assigned to the user; with ``all_areas`` (the owner
+        only, api-v2 ``scope=all``) every polygon of the survey area.
+        ``last_fetched``: only those edited since — never used for the
+        assigned scope, where an assignment moves no ``edited_on``."""
+        params = {"survey_area_id": survey_area_id, "last_fetched": int(last_fetched), "cursor": cursor}
+        if all_areas:
+            params["scope"] = "all"
+        data = self.call("GET", f"map/{proj_id}/mobile/sa-feat-list", params=params, feedback=feedback)
         return self._page(data)
 
     def sa_feat_attrs(self, proj_id: int, survey_area_id: int, geom_ids: Sequence[int], feedback=None) -> List[dict]:
@@ -317,26 +328,31 @@ class ApiClient:
         proj_id: int,
         *,
         survey_area_id: int,
-        geom_ids: Sequence[int],
+        geom_ids: Optional[Sequence[int]],
         shp_id: int,
         g_type: int,
         last_fetched: int,
         cursor: Optional[str] = None,
         feedback=None,
+        all_areas: bool = False,
     ) -> Page:
-        data = self.call(
-            "GET",
-            f"map/{proj_id}/mobile/feat-list",
-            params={
-                "survey_area_id": survey_area_id,
-                "survey_area_geom_id": _ids_param(geom_ids),
-                "shp_id": shp_id,
-                "geom_type": g_type,
-                "last_fetched": int(last_fetched),
-                "cursor": cursor,
-            },
-            feedback=feedback,
-        )
+        """Features touching the polygons ``geom_ids``. With ``all_areas``
+        (the owner only, api-v2 ``scope=all``) they may be any polygons of the
+        survey area, and ``None`` means all of them."""
+        if geom_ids is None and not all_areas:
+            raise ValueError("every polygon is only readable with all areas")
+        params = {
+            "survey_area_id": survey_area_id,
+            "shp_id": shp_id,
+            "geom_type": g_type,
+            "last_fetched": int(last_fetched),
+            "cursor": cursor,
+        }
+        if geom_ids is not None:
+            params["survey_area_geom_id"] = _ids_param(geom_ids)
+        if all_areas:
+            params["scope"] = "all"
+        data = self.call("GET", f"map/{proj_id}/mobile/feat-list", params=params, feedback=feedback)
         return self._page(data)
 
     def feat_attrs(

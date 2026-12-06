@@ -18,6 +18,12 @@ and whether a survey-area polygon is assigned to the caller
 polygons — owners included — so a project without one is listed but can't be
 opened. A server that predates the two flags sends neither: nothing is blocked.
 
+``can_sync_all_areas`` says the owner may sync every survey-area polygon of the
+project instead (api-v2 ``scope=all``). The owner's choice is kept per project
+(``Config.all_areas``) and applied by ``with_scope`` as ``all_areas``: then
+every polygon syncs, and only a project with no survey area at all is blocked.
+A server that predates the flag doesn't send it: no All areas.
+
 The ``data`` block is what the web answer sheet lets the caller do — the Data
 row of Web access plus the five answer-modal switches — and drives the
 feature form exactly as it drives geodit-ui's map Data sheet (``DataCaps``). A
@@ -28,8 +34,8 @@ The server answers 403 when the user holds none of the three roles anywhere.
 
 from __future__ import annotations
 
-from dataclasses import dataclass
-from typing import Iterable, List, Mapping, Optional
+from dataclasses import dataclass, replace
+from typing import Callable, Iterable, List, Mapping, Optional
 
 ROLE_OWNER = 1
 ROLE_ADMIN = 2
@@ -109,6 +115,12 @@ class ProjectInfo:
     # The row carried ``data`` (the server resolved Web access). An older server
     # doesn't send it: the plugin then reads the settings itself (``web_access``).
     data_known: bool = False
+    # The owner may sync every survey area (api-v2 ``scope=all``); never set
+    # for an admin or editor.
+    can_sync_all_areas: bool = False
+    # Local, never from the server: the project syncs all its survey areas —
+    # the owner chose it, and may (``with_scope``).
+    all_areas: bool = False
 
     @property
     def role_label(self) -> str:
@@ -125,12 +137,30 @@ class ProjectInfo:
 
     @property
     def area_blocker(self) -> Optional[str]:
-        """Why the project can't be opened for lack of a survey area, else ``None``."""
+        """Why the project can't be opened for lack of a survey area, else
+        ``None``. With all areas, only a project with none at all is blocked."""
         if self.has_survey_area is False:
             return AREA_NO_SURVEY_AREA
-        if self.has_assigned_area is False:
+        if self.has_assigned_area is False and not self.all_areas:
             return AREA_NOT_ASSIGNED
         return None
+
+    @property
+    def may_sync_all_areas(self) -> bool:
+        """The owner can switch this project to all its survey areas."""
+        return self.is_owner and self.can_sync_all_areas
+
+    @property
+    def can_open_with_all_areas(self) -> bool:
+        """Listed but blocked only because no area is assigned to the owner,
+        which All areas would open."""
+        return (
+            self.may_sync_all_areas
+            and not self.all_areas
+            and self.visible
+            and self.has_survey_area is not False
+            and self.has_assigned_area is False
+        )
 
     @property
     def area_label(self) -> str:
@@ -139,7 +169,10 @@ class ProjectInfo:
     def area_request(self, no_survey_area: bool) -> str:
         """How to get a survey area assigned, as the no-area hints say it.
         Uploading one and assigning areas both take Survey area write on the
-        web (Web access → Map → Survey area)."""
+        web (Web access → Map → Survey area). Syncing all areas, an uploaded
+        one is enough."""
+        if no_survey_area and self.all_areas:
+            return "Upload one on the web Map page (Upload → As survey area)"
         if no_survey_area and self.can_edit_areas:
             return "Upload one on the web Map page (Upload → As survey area) and assign yourself an area (Assign area)"
         if no_survey_area:
@@ -153,7 +186,8 @@ class ProjectInfo:
 
     @property
     def can_open(self) -> bool:
-        """Shown and openable: visible, and a survey-area polygon is assigned to the user."""
+        """Shown and openable: visible, and a survey-area polygon is assigned to
+        the user (any polygon, with all areas)."""
         return self.visible and self.area_blocker is None
 
     @property
@@ -235,10 +269,26 @@ def parse_desktop_projects(items: Iterable[Mapping]) -> List[ProjectInfo]:
                 has_assigned_area=_opt_flag(item, "has_assigned_area"),
                 data=DataCaps.parse(item.get("data")),
                 data_known=isinstance(item.get("data"), Mapping),
+                can_sync_all_areas=role == ROLE_OWNER and _flag(item, "can_sync_all_areas", False),
             )
         )
-    # Projects that can't be opened for lack of an assigned area go last.
-    out.sort(key=lambda p: (p.area_blocker is not None, p.name.casefold(), p.id))
+    out.sort(key=_list_order)
+    return out
+
+
+def _list_order(project: ProjectInfo):
+    # Projects that can't be opened for lack of a survey area go last.
+    return (project.area_blocker is not None, project.name.casefold(), project.id)
+
+
+def with_scope(projects: Iterable[ProjectInfo], wanted: Callable[[int], bool]) -> List[ProjectInfo]:
+    """``projects`` with ``all_areas`` set where the owner chose All areas
+    (``wanted(project_id)``) and may sync them, in list order."""
+    out = []
+    for project in projects:
+        all_areas = project.may_sync_all_areas and bool(wanted(project.id))
+        out.append(project if project.all_areas == all_areas else replace(project, all_areas=all_areas))
+    out.sort(key=_list_order)
     return out
 
 

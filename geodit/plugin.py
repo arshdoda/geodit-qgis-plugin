@@ -44,7 +44,7 @@ import os
 import time
 import traceback
 from dataclasses import dataclass, replace
-from typing import Dict, List, Optional, Set
+from typing import Dict, List, Optional, Set, Tuple
 
 from qgis.core import Qgis, QgsApplication, QgsMessageLog, QgsProject
 from qgis.gui import QgsApplicationExitBlockerInterface
@@ -56,18 +56,26 @@ from .config import Config, SecretStore
 from .core import jwt as jwt_claims
 from .core.clock import ServerClock
 from .core.policy import PLAN_EXPIRED_RETRY_S, backoff_delay, login_identity
-from .core.projects import AREA_NOT_ASSIGNED, ProjectInfo, hidden_counts, parse_desktop_projects, visible_projects
+from .core.projects import (
+    AREA_NOT_ASSIGNED,
+    ProjectInfo,
+    hidden_counts,
+    parse_desktop_projects,
+    visible_projects,
+    with_scope,
+)
 from .core.status import FAILED, NOT_SYNCED, OK, PLAN_EXPIRED, RATE_LIMITED, Status, plural, sync_status
 from .core.web_access import resolve as resolve_web_access
 from .net.errors import ApiError, NotFound, PermissionDenied, RateLimited, ServerTooOld, SessionExpired
 from .net.tokens import STORED_CURRENT, STORED_NONE, STORED_OLDER, TokenStore, stored_copy
-from .qgis_ui.dock import PAGE_PROJECTS, GeoditDock
+from .qgis_ui.dock import PAGE_PROJECTS, GeoditDock, confirm
 from .qgis_ui.feature_picker import FeaturePicker
 from .qgis_ui.layers import KIND_LAYER, PROP, LayerManager
 from .qgis_ui.pick import FeaturePickTool, PointPickTool
 from .qgis_ui.theme import Theme, line_icon
 from .responses import ORPHANED_FORM_TEXT, FeatureFormController
 from .store import paths
+from .store.project_store import SCOPE_ALL
 from .sync.context import LayerEvent, ModifiedLayers, SyncContext, SyncReport
 from .sync.task import CallTask, SyncTask
 
@@ -89,6 +97,44 @@ _SKIP_BACKOFF = frozenset({"saved", "permissions", "open", "manual"})
 _SKIP_RATE_LIMIT = frozenset({"manual", "open"})
 # Background ticks stay out of the way (no progress bar, not in the task bar).
 _QUIET = frozenset({"timer", "saved"})
+
+
+def all_areas_question(project: ProjectInfo, switch: str) -> Tuple[str, str, str]:
+    """The confirm before an All areas ``switch`` — ``"on"`` or ``"off"`` (the
+    panel's button), or ``"open"`` (the list's card of an owner's project
+    with no area assigned to them): ``(title, text, its yes button)``."""
+    name = project.name
+    if switch == "on":
+        return (
+            "Sync all survey areas",
+            f"Sync all survey areas of {name}?\n\nQGIS downloads every survey-area polygon, assigned to you or not, "
+            "with the features in them, and keeps them in sync. The first download can take a while on a large "
+            "project.",
+            "Sync all areas",
+        )
+    if switch == "open":
+        return (
+            "Open with all areas",
+            f"No survey area is assigned to you in {name}.\n\nAs the project owner, you can open it with all its "
+            "survey areas: QGIS downloads every survey-area polygon with the features in them, and keeps them in "
+            "sync. The first download can take a while on a large project.",
+            "Open with all areas",
+        )
+    if project.has_assigned_area is False:
+        what = (
+            "No survey area is assigned to you there, so the layers turn read-only and stop updating. Everything "
+            "already in QGIS stays, and changes you saved still upload."
+        )
+    else:
+        what = (
+            "Features outside your areas leave QGIS, after any edits you made to them upload. Features you added or "
+            "moved outside your areas stay, and wait to upload until you sync all areas again."
+        )
+    return (
+        "Sync your areas only",
+        f"Sync only the survey areas assigned to you in {name}?\n\n{what}",
+        "Sync my areas only",
+    )
 
 
 @dataclass
@@ -192,6 +238,10 @@ class GeoditPlugin:
         self._push_paused_until = 0.0
         self._failures = 0
         self._area_blocked_seen = False  # the open project has no survey area assigned
+        # Projects whose All areas the server refused this session (their owner
+        # no more): they sync the assigned areas until the owner asks again.
+        self._all_areas_refused: Set[int] = set()
+        self._first_all_areas = False  # the running sync is the project's first in all its survey areas
         self._logged_warnings: Set[str] = set()
         self._last_caps_refresh = 0.0
         self._caps_call_running = False
@@ -375,7 +425,106 @@ class GeoditPlugin:
 
     def sync_step_text(self) -> str:
         task = self._sync_task
-        return task.step_text if task is not None else ""
+        if task is None:
+            return ""
+        if self._first_all_areas:
+            return "Downloading all survey areas. The first download can take a while."
+        return task.step_text
+
+    # ============================================================ All areas
+    def _scoped(self, projects: List[ProjectInfo]) -> List[ProjectInfo]:
+        """``projects`` with each owner's All areas choice applied. The choice
+        is shared with other QGIS windows: re-read first."""
+        self.config.sync()
+        return with_scope(projects, self._wants_all_areas)
+
+    def _wants_all_areas(self, project_id: int) -> bool:
+        return (
+            self.user_id is not None
+            and project_id not in self._all_areas_refused
+            and self.config.all_areas(self.base_url, self.user_id, project_id)
+        )
+
+    def set_all_areas(self, on: bool) -> None:
+        """The dock's All areas button: after a yes, the open project syncs
+        every survey area — or, switched off, only those assigned to the owner."""
+        project = self.project
+        if project is None or not project.may_sync_all_areas or on == project.all_areas:
+            return
+        asked = confirm(self.dock, *all_areas_question(project, "on" if on else "off"))
+        current = self.project  # a sync may have replaced it under the dialog
+        if not asked or current is None or current.id != project.id or on == current.all_areas:
+            return
+        self.config.set_all_areas(self.base_url, self.user_id, current.id, on)
+        if on:
+            self._all_areas_refused.discard(current.id)
+        self._rescope(on)
+        self._sync_in_scope("manual")
+
+    def open_with_all_areas(self, project: ProjectInfo) -> None:
+        """The project list's card of an owner's project with no area assigned
+        to them: after a yes, it opens with all its survey areas."""
+        if not project.can_open_with_all_areas:
+            return
+        asked = confirm(self.dock, *all_areas_question(project, "open"))
+        listed = next((p for p in self.projects if p.id == project.id), None)  # the list may be newer now
+        if asked and listed is not None and listed.may_sync_all_areas and listed.visible:
+            self.open_project(listed, all_areas=True)
+
+    def _rescope(self, all_areas: bool) -> None:
+        """The open project syncs all its survey areas (or only those assigned
+        to the user) from the next sync on. Its list entry, layers and panel
+        follow now, and so does its area state: the next sync confirms it."""
+        if self.project is None:
+            raise RuntimeError("no project is open")
+        updated = replace(self.project, all_areas=all_areas)
+        self.projects = [replace(p, all_areas=all_areas) if p.id == updated.id else p for p in self.projects]
+        self._apply_open_project(updated, announce=False)
+        self._apply_scope_state()
+
+    def _apply_scope_state(self) -> None:
+        """The area state of the open project's scope, as the list knows it:
+        with all areas, only a project with no survey area is blocked."""
+        project = self.project
+        blocked = project.area_blocker is not None
+        self._area_blocked_seen = blocked
+        self.layers.set_area_blocked(blocked, warn=False)  # the switch said what happens
+        if self.dock is not None:
+            self.dock.set_area_blocked(blocked)
+
+    def _sync_in_scope(self, reason: str) -> None:
+        """A sync in the open project's scope. One running in the other scope
+        stops first (a canceled pull keeps its place); this one follows it."""
+        task = self._sync_task
+        if task is not None and task.ctx.all_areas != self.project.all_areas:
+            task.cancel()
+        self.request_sync(reason)
+
+    def _follow_scope(self) -> None:
+        """Another QGIS window switched All areas for the open project (the
+        settings are shared): follow it quietly, before the next sync."""
+        project = self.project
+        if project is None or not project.may_sync_all_areas:
+            return
+        self.config.sync()
+        wanted = self._wants_all_areas(project.id)
+        if wanted != project.all_areas:
+            self._rescope(wanted)
+
+    def _all_areas_denied(self) -> None:
+        """The server refused All areas — the user owns the project no more,
+        which the list doesn't show yet. Back to the areas assigned to them for
+        this session, until the owner asks again: no retry loop."""
+        project = self.project
+        self._all_areas_refused.add(project.id)
+        self._rescope(False)
+        self._message(
+            "Only the project owner can sync all survey areas; QGIS now syncs the areas assigned to you.",
+            Qgis.MessageLevel.Warning,
+            0,
+        )
+        self._refresh_caps()
+        self._queue("permissions", full=False, discard=False)
 
     # ============================================================ sign in
     def sign_in(self, *, username, phone, country_code, password, remember) -> None:
@@ -413,6 +562,7 @@ class GeoditPlugin:
         self._failures = 0
         self._queued = None
         self._logged_warnings = set()
+        self._all_areas_refused = set()
         self._last_caps_refresh = 0.0
 
     def _end_session(self, tokens: TokenStore) -> Optional[CallTask]:
@@ -590,7 +740,7 @@ class GeoditPlugin:
         elif not self.remember:
             self.secrets.delete(self.base_url)
             self.config.forget(self.base_url)
-        self.projects = projects
+        self.projects = self._scoped(projects)
         self._last_caps_refresh = time.time()
         if self.project is not None and self._session_dead:
             # Signed in again after the session died: carry on where we were —
@@ -714,6 +864,11 @@ class GeoditPlugin:
             return "the Map page is turned off for your role"
         if project.is_expired:
             return "the owner's plan has expired"
+        if project.area_blocker == AREA_NOT_ASSIGNED and project.can_open_with_all_areas:
+            return (
+                "no survey area is assigned to you (as its owner, you can open it with all its survey areas from "
+                "the project list)"
+            )
         if project.area_blocker == AREA_NOT_ASSIGNED:
             return "no survey area is assigned to you"
         return "it has no survey area yet"
@@ -752,7 +907,7 @@ class GeoditPlugin:
                     self._show_projects(self._error_text(exc))
                 return
             self._last_caps_refresh = time.time()
-            self.projects = projects
+            self.projects = self._scoped(projects)
             self._show_projects()
 
         self._run("Geodit: refreshing projects", work, done)
@@ -787,18 +942,29 @@ class GeoditPlugin:
         self._run("Geodit: checking permissions", work, done)
 
     def _apply_projects(self, projects: List[ProjectInfo]) -> None:
-        self.projects = projects
+        self.projects = self._scoped(projects)
         if self.dock is not None and self.project is None and self.dock.stack.currentIndex() == PAGE_PROJECTS:
             self._show_projects()
         current = self.project
         if current is None:
             return
-        match = next((p for p in projects if p.id == current.id), None)
+        match = next((p for p in self.projects if p.id == current.id), None)
         if match is None or not match.can_view:
             self._message(f"You no longer have access to {current.name} in QGIS.", Qgis.MessageLevel.Warning, 0)
             self.close_project()
             return
         self._apply_open_project(self._with_web_access(match))
+        if match.all_areas != current.all_areas:
+            # The server no longer offers All areas (no longer the owner), or
+            # another QGIS window switched it: the new scope applies now.
+            self._apply_scope_state()
+            if current.may_sync_all_areas and not match.may_sync_all_areas:
+                self._message(
+                    "Only the project owner can sync all survey areas; QGIS now syncs the areas assigned to you.",
+                    Qgis.MessageLevel.Warning,
+                    0,
+                )
+            self._sync_in_scope("permissions")
         self._read_web_access(match)
 
     def _apply_open_project(self, updated: ProjectInfo, *, announce: bool = True) -> None:
@@ -924,9 +1090,18 @@ class GeoditPlugin:
         self._show_signed_out("Your session has expired. Please sign in again.")
 
     # ============================================================ projects
-    def open_project(self, project: ProjectInfo) -> None:
+    def open_project(self, project: ProjectInfo, all_areas: Optional[bool] = None) -> None:
+        """``all_areas``: the owner's choice made as it opens (the project
+        list's "Open with all areas"), kept for the project from now on;
+        ``None`` keeps the one made before."""
         if self.user_id is None or self.worker_id is None:
             return
+        if all_areas is not None and project.may_sync_all_areas:
+            self.config.set_all_areas(self.base_url, self.user_id, project.id, all_areas)
+            if all_areas:
+                self._all_areas_refused.discard(project.id)
+            project = replace(project, all_areas=all_areas)
+            self.projects = [replace(p, all_areas=all_areas) if p.id == project.id else p for p in self.projects]
         # Without an assigned area there is nothing to sync — except for the
         # project already open (it lost its area mid-session and stays open).
         reopening = self.project is not None and self.project.id == project.id
@@ -963,13 +1138,20 @@ class GeoditPlugin:
         is reassigned — say so if changes still wait."""
         project = self.project
         pending = self._last_report.pending_total if self._last_report is not None else 0
-        if project is not None and self.layers.area_blocked and pending:
+        # The owner may open it again with all its survey areas: nothing waits for an area.
+        stuck = project is not None and self.layers.area_blocked and not project.can_open_with_all_areas
+        if stuck and pending:
             verb = "hasn't" if pending == 1 else "haven't"
+            if project.all_areas:
+                why = "The project has no survey area any more, so you can't open it again until one is uploaded"
+            else:
+                why = (
+                    "No survey area is assigned to you there any more, so you can't open the project again until one is"
+                )
             answer = QMessageBox.question(
                 self.dock,
                 "Leave project",
-                f"{plural(pending, 'change')} in {project.name} {verb} been uploaded yet. No survey area is "
-                "assigned to you there any more, so you can't open the project again until one is; "
+                f"{plural(pending, 'change')} in {project.name} {verb} been uploaded yet. {why}; "
                 "your changes stay on this computer until then. Leave anyway?",
             )
             if answer != QMessageBox.StandardButton.Yes:
@@ -1053,10 +1235,11 @@ class GeoditPlugin:
         self.request_sync("manual")
 
     def full_resync(self) -> None:
+        where = "all survey areas" if self.project is not None and self.project.all_areas else "your survey area"
         answer = QMessageBox.question(
             self.dock,
             "Full re-sync",
-            "Download everything in your survey area again? Unsynced local edits are kept; local "
+            f"Download everything in {where} again? Unsynced local edits are kept; local "
             "copies of features that no longer exist on the server are removed. This can take a "
             "while on large layers.",
         )
@@ -1104,7 +1287,9 @@ class GeoditPlugin:
             return
         if now - self._last_caps_refresh > CAPS_REFRESH_S:
             self._refresh_caps()
+        self._follow_scope()
         self.layers.refresh_modified()
+        all_areas = self.project.all_areas
         ctx = SyncContext(
             base_url=self.base_url,
             data_root=self.config.data_root,
@@ -1118,7 +1303,10 @@ class GeoditPlugin:
             can_edit=self.project.can_edit,
             can_delete=self.project.can_delete,
             discard_local=discard,
+            all_areas=all_areas,
+            fresh_area=reason in ("manual", "open"),  # all areas: read whole, not only what changed
         )
+        self._first_all_areas = all_areas and self.layers.sa_scope != SCOPE_ALL
         quiet = reason in _QUIET
         task = SyncTask(
             f"Geodit sync: {self.project.name}", ctx, self.tokens, self.clock, self._on_sync_done, quiet=quiet
@@ -1153,8 +1341,10 @@ class GeoditPlugin:
         try:
             if task is not self._sync_task or self.project is None or event.project_id != self.project.id:
                 return  # a sync of a project that is no longer open
-            self.layers.apply_layer_event(event)
-            if event.kind == "survey_area":
+            # A sync of the scope before a switch: its rows show, its area state is the old scope's.
+            in_scope = task.ctx.all_areas == self.project.all_areas
+            self.layers.apply_layer_event(event, area=in_scope)
+            if event.kind == "survey_area" and in_scope:
                 self._on_area_state(event.area_blocked, event.no_survey_area)
         except Exception:  # noqa: BLE001 - never raise into Qt's event loop
             self._log(traceback.format_exc(), Qgis.MessageLevel.Warning)
@@ -1172,18 +1362,26 @@ class GeoditPlugin:
         self._area_blocked_seen = blocked
         # Patch the list entry, so the picker marks (or frees) the project
         # without waiting for the hourly list refresh. A change between the
-        # two blocked kinds waits for it.
-        patched = replace(
-            project,
-            has_assigned_area=not blocked,
-            has_survey_area=False if no_survey_area else (True if not blocked else None),
-        )
+        # two blocked kinds waits for it. With all areas, blocked means no
+        # survey area at all; whether one is assigned stays as the server said.
+        if project.all_areas:
+            patched = replace(project, has_survey_area=not blocked)
+        else:
+            patched = replace(
+                project,
+                has_assigned_area=not blocked,
+                has_survey_area=False if no_survey_area else (True if not blocked else None),
+            )
         self.projects = [patched if p.id == project.id else p for p in self.projects]
         self.project = patched
         if blocked:
+            lead = (
+                f"{project.name} has no survey area any more."
+                if project.all_areas
+                else f"No survey area is assigned to you in {project.name} any more."
+            )
             self._message(
-                f"No survey area is assigned to you in {project.name} any more. Its layers are read-only now; "
-                "changes you already saved still upload.",
+                f"{lead} Its layers are read-only now; changes you already saved still upload.",
                 Qgis.MessageLevel.Warning,
                 0,
             )
@@ -1242,9 +1440,14 @@ class GeoditPlugin:
         notes: List[tuple] = []
         outcome = OK
         kind = report.error_kind
+        # A sync of the scope before an All areas switch (the switch canceled
+        # it): its rows show, but not its area state, which the next one says.
+        in_scope = task.ctx.all_areas == self.project.all_areas
         if kind == "session_expired":
             self._on_session_expired()
             return
+        if kind == "all_areas_denied" and in_scope:
+            self._all_areas_denied()  # then on: what it pulled before the refusal still shows
         if kind == "forbidden":
             self._message(f"You no longer have access to {self.project.name}.", Qgis.MessageLevel.Warning, 0)
             self.close_project()
@@ -1281,21 +1484,23 @@ class GeoditPlugin:
             self._backoff_until = self._rate_limit_until = 0.0
         if report.busy:
             notes.append(("info", "Another QGIS window is syncing this project right now."))
-        if report.canceled:
+        if report.canceled and in_scope:
             notes.append(("info", "Sync was canceled."))
-        if report.area_checked:
+        if report.area_checked and in_scope:
             self._on_area_state(report.area_blocked, report.no_survey_area)
         for shp_id in [k for k, lr in report.layers.items() if lr.orphaned and self.layers.is_removed(k)]:
             del report.layers[shp_id]  # the user removed it while this sync ran
-        self.layers.apply_report(report)
+        self.layers.apply_report(report, area=in_scope)
         # Only a sync that ran to the end counted the pending changes and the problems.
         completed = report.ok or kind == "plan_expired"
         if completed:
             self._last_sync_at = now
             self._last_report = report
-        notes += self._report_notes(report, self.project)
-        # A sync that was skipped or canceled changed nothing: the last status stands.
-        self._show_status(None if report.busy or report.canceled else outcome, notes)
+        notes += self._report_notes(report, self.project, area=in_scope)
+        # A sync that was skipped, canceled, refused All areas or ran in the
+        # scope before a switch: the last status stands until the next one.
+        keep = report.busy or report.canceled or not in_scope or kind == "all_areas_denied"
+        self._show_status(None if keep else outcome, notes)
         if completed:
             self.dock.set_issues(report)  # a layer removed on the server is listed there
             self._push_form_layers()
@@ -1315,26 +1520,28 @@ class GeoditPlugin:
                 pending=report.pending_total if report is not None else None,
                 can_edit=self.project.can_edit if self.project is not None else True,
                 area_blocked=self.layers.area_blocked,
+                all_areas=self.project is not None and self.project.all_areas,
             )
             self._shown_status = status
         state, headline, detail = status
         self.dock.set_status(detail, notes, state=state, headline=headline)
 
     @staticmethod
-    def _report_notes(report: SyncReport, project: ProjectInfo) -> List[tuple]:
+    def _report_notes(report: SyncReport, project: ProjectInfo, *, area: bool = True) -> List[tuple]:
+        """``area``: the sync ran in the project's scope, so its area state holds."""
         notes: List[tuple] = []
-        if report.area_blocked:
+        if report.area_blocked and area:
             if report.no_survey_area:
                 lead = "This project has no survey area"
             else:
                 lead = "No survey area is assigned to you in this project"
-            notes.append(
-                (
-                    "warning",
-                    f"{lead}, so nothing downloads and the layers are read-only. Changes you already saved still "
-                    f"upload. {project.area_request(report.no_survey_area)}, then click Sync now.",
-                )
+            text = (
+                f"{lead}, so nothing downloads and the layers are read-only. Changes you already saved still "
+                f"upload. {project.area_request(report.no_survey_area)}, then click Sync now."
             )
+            if project.may_sync_all_areas and not project.all_areas and not report.no_survey_area:
+                text += " Or click All areas to sync every survey area."
+            notes.append(("warning", text))
         restored = report.restored_total
         if restored:
             were = "was" if restored == 1 else "were"

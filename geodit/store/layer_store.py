@@ -145,7 +145,7 @@ class LayerStore:
                 "colmap": json.dumps(colmap),
                 "retired": "[]",
                 "watermark_ms": "",
-                "drained_geoms": "[]",
+                "drained_geoms": "{}",
                 "last_mint_ms": "0",
                 "last_mint_seq": "-1",
                 "state": STATE_ACTIVE,
@@ -194,7 +194,19 @@ class LayerStore:
         return int(raw) if raw not in (None, "") else None
 
     def drained_geoms(self) -> Set[int]:
+        """The polygons this layer was last drained for (either format below)."""
         return {int(g) for g in self.meta_json("drained_geoms", [])}
+
+    def drained_digests(self) -> Optional[Dict[int, str]]:
+        """``{polygon id: digest of its geometry when this layer was drained
+        for it}``, so a reshape is still seen by a layer whose pull was skipped
+        on the tick it happened. ``None`` for a file an older version wrote,
+        which kept only the ids; an older version reads this format's keys as
+        those ids."""
+        raw = self.meta_json("drained_geoms", [])
+        if not isinstance(raw, dict):
+            return None
+        return {int(g): str(d) for g, d in raw.items()}
 
     # --------------------------------------------------------------- schema
     def colmap(self) -> Dict[str, str]:
@@ -917,16 +929,20 @@ class LayerStore:
         check_ogr(lyr.SetFeature(feat), f"update {self.table}")
         return int(fid)
 
-    def finish_pull(self, watermark_ms: int, drained: Sequence[int]) -> None:
+    def finish_pull(self, watermark_ms: int, drained: Mapping[int, str]) -> None:
+        """The pull ran to the end: the next starts at ``watermark_ms``, and the
+        layer holds every feature of the polygons in ``drained`` (polygon id →
+        digest of its geometry now)."""
+        digests = {str(int(g)): str(d) for g, d in sorted((int(g), d) for g, d in drained.items())}
         with transaction(self.ds):
-            self.set_meta({"watermark_ms": str(int(watermark_ms)), "drained_geoms": sorted({int(g) for g in drained})})
+            self.set_meta({"watermark_ms": str(int(watermark_ms)), "drained_geoms": digests})
 
     # ----------------------------------------------------------- housekeeping
     def prune_outside(self, fence) -> int:
         """Drop unmodified, server-known rows that no longer intersect any
-        assigned polygon (area unassigned / reshaped). ``fence`` is an OGR
-        geometry (the union of assigned polygons); ``None`` prunes everything
-        unmodified — the user has no assigned area left."""
+        synced polygon (area unassigned / reshaped / All areas turned off).
+        ``fence`` is an OGR geometry (the union of the polygons); ``None``
+        prunes everything unmodified — the engine never passes it."""
         lyr = self.ds.GetLayerByName(self.table)
         inside: Set[int] = set()
         if fence is not None:

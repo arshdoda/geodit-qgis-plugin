@@ -41,6 +41,7 @@ from qgis.PyQt.QtWidgets import (
     QListWidget,
     QListWidgetItem,
     QMenu,
+    QMessageBox,
     QProgressBar,
     QPushButton,
     QScrollArea,
@@ -67,6 +68,7 @@ from .widgets import (
     TITLE_ROLE,
     Avatar,
     Banner,
+    ButtonRow,
     CardDelegate,
     EmptyState,
     FitList,
@@ -98,6 +100,15 @@ Note = Union[str, Tuple[str, str]]  # text (a warning) or (kind, text)
 _DATA_HINT = "Click on a feature to open its data."  # the web map's Data-tool hint, word for word
 _DATA_TIP = "Open a feature's survey data: turn this on, then click a feature on the map."
 _NO_FORM_TIP = "No layer in this project has a survey form."
+_ALL_AREAS_TIP = "Sync every survey area of this project, not only those assigned to you. Only the project owner can."
+_FULL_TIP = (
+    "Download everything in your area again and drop local copies of features that no longer exist on the "
+    "server. Unsynced local edits are kept."
+)
+_FULL_ALL_TIP = (
+    "Download everything in all survey areas again and drop local copies of features that no longer exist on "
+    "the server. Unsynced local edits are kept."
+)
 _ATTENTION_SHOWN = 3  # rows before "Show all"
 _PROJECT_TILE = 320  # the narrowest project card: one to three columns in a dock
 _NOTE_ICON = {"info": ("info", "info"), "error": ("error", "danger"), "success": ("check", "success")}
@@ -118,6 +129,31 @@ def _secondary(text: str) -> QPushButton:
     btn.setCursor(Qt.CursorShape.PointingHandCursor)
     btn.setAutoDefault(False)
     return btn
+
+
+def confirm(parent: Optional[QWidget], title: str, text: str, accept: str) -> bool:
+    """A question whose yes says what it does: ``accept``, in the dock's
+    orange, beside Cancel. True for the yes."""
+    box, yes = confirm_box(parent, title, text, accept)
+    box.exec()
+    return box.clickedButton() is yes
+
+
+def confirm_box(parent: Optional[QWidget], title: str, text: str, accept: str) -> Tuple[QMessageBox, QPushButton]:
+    """``confirm``'s dialog, not shown yet, and its yes button."""
+    box = QMessageBox(parent)
+    box.setIcon(QMessageBox.Icon.Question)
+    box.setWindowTitle(title)
+    box.setText(text)
+    yes = box.addButton(accept, QMessageBox.ButtonRole.AcceptRole)
+    yes.setProperty("variant", "primary")
+    cancel = box.addButton(QMessageBox.StandardButton.Cancel)
+    cancel.setProperty("variant", "secondary")
+    box.setDefaultButton(yes)
+    box.setEscapeButton(cancel)
+    # After the variants are set, so the buttons are styled by them; it styles nothing else.
+    box.setStyleSheet(stylesheet(Theme.current()))
+    return box, yes
 
 
 def _field(placeholder: str = "", widget: Optional[QLineEdit] = None) -> QLineEdit:
@@ -265,6 +301,13 @@ class GeoditDock(QDockWidget):
         self._click_hold = QTimer(self)
         self._click_hold.setSingleShot(True)
         self._click_hold.timeout.connect(self._release_project_page)  # a method: dropped with the dock
+        # The owner's card with no area assigned to them asks before it opens:
+        # once the click is handled, as a click can also activate the card.
+        self._offer_project: Optional[ProjectInfo] = None
+        self._offer_timer = QTimer(self)
+        self._offer_timer.setSingleShot(True)
+        self._offer_timer.setInterval(0)
+        self._offer_timer.timeout.connect(self._offer_all_areas)  # a method: dropped with the dock
         # A 429 at sign-in (``hold_*``): Sign in waits until a deadline for the
         # account it was for — the server's lockout is per account — and
         # Verify for its own. Wall-clock time, like sync's wait, so a wait
@@ -329,6 +372,7 @@ class GeoditDock(QDockWidget):
             self.form_hint_icon.setPixmap(line_icon("database", theme.accent_text, 14).pixmap(14, 14))
             self._style_sync_btn()
             self._paint_form_tool()
+            self._paint_all_areas()
             self._fill_form_layers()
             self._refresh_note_icons()
             self._refresh_account_icon()
@@ -606,13 +650,19 @@ class GeoditDock(QDockWidget):
 
     def _open(self, item: Optional[QListWidgetItem]) -> None:
         """A click on a project card (or Enter) opens it — or, for one that
-        can't be opened, says why."""
+        can't be opened, says why. The owner's project with no area assigned
+        to them offers to open it with all its survey areas."""
         if self._busy or self.stack.currentIndex() != PAGE_PROJECTS or item is None or item.isHidden():
             return
         project = self._item_project(item)
         if project is None:
             return
         self.project_list.clearSelection()
+        if project.can_open_with_all_areas:
+            self.projects_notice.set_message("")
+            self._offer_project = project
+            self._offer_timer.start()
+            return
         if not project.can_open:
             self.projects_notice.set_message(self._blocked_text(project), "warning")
             return
@@ -620,6 +670,11 @@ class GeoditDock(QDockWidget):
         self._hold_project_page(True)
         self._click_hold.start(QApplication.doubleClickInterval())
         self.c.open_project(project)
+
+    def _offer_all_areas(self) -> None:
+        project, self._offer_project = self._offer_project, None
+        if project is not None and not self._busy and self.stack.currentIndex() == PAGE_PROJECTS:
+            self.c.open_with_all_areas(project)
 
     def _hold_project_page(self, hold: bool) -> None:
         self.stack.widget(PAGE_PROJECT).setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, hold)
@@ -637,7 +692,12 @@ class GeoditDock(QDockWidget):
 
     @staticmethod
     def _project_subtitle(project: ProjectInfo) -> str:
-        parts = [project.area_label] if project.area_blocker else [project.access_label]
+        if project.area_blocker:
+            parts = [project.area_label]
+        else:
+            parts = [project.access_label]
+            if project.all_areas:
+                parts.append("all survey areas")
         if not project.is_owner and project.owner_name:
             parts.append(f"owned by {project.owner_name}")
         return " · ".join(parts)
@@ -662,10 +722,7 @@ class GeoditDock(QDockWidget):
         more = QMenu(self.more_btn)
         more.setToolTipsVisible(True)
         self.full_action = more.addAction("Full re-sync…")
-        self.full_action.setToolTip(
-            "Download everything in your area again and drop local copies of features that no "
-            "longer exist on the server. Unsynced local edits are kept."
-        )
+        self.full_action.setToolTip(_FULL_TIP)
         self.full_action.triggered.connect(lambda _checked=False: self.c.full_resync())
         self.discard_action = more.addAction("Discard unsynced changes…")
         self.discard_action.setToolTip(
@@ -676,7 +733,7 @@ class GeoditDock(QDockWidget):
         top.addWidget(self.more_btn)
         layout.addLayout(top)
 
-        # ---- Header: the project, what you may do in it, and the Data tool.
+        # ---- Header: the project, what you may do in it, the owner's All areas and the Data tool.
         title_block, tb = _column(4)
         title_row = QHBoxLayout()
         title_row.setSpacing(10)
@@ -704,8 +761,17 @@ class GeoditDock(QDockWidget):
         self.form_btn.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed)
         self.form_btn.setToolTip(_DATA_TIP)
         self.form_btn.clicked.connect(self._form_clicked)
+        # The owner's switch between the survey areas assigned to them and all of them.
+        self.all_btn = _secondary("All areas")
+        self.all_btn.setIconSize(QSize(16, 16))
+        self.all_btn.setCheckable(True)
+        self.all_btn.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed)
+        self.all_btn.setToolTip(_ALL_AREAS_TIP)
+        self.all_btn.clicked.connect(self._all_areas_clicked)
+        self.all_btn.hide()
+        self.header_tools = ButtonRow([self.all_btn, self.form_btn], spacing=8)
         # Beside the name on a wide dock, under it on a narrow one.
-        self.header_row = SplitRow(title_block, self.form_btn, tail_align=Qt.AlignmentFlag.AlignTop)
+        self.header_row = SplitRow(title_block, self.header_tools, tail_align=Qt.AlignmentFlag.AlignTop)
         layout.addWidget(self.header_row)
 
         # ---- What the Data tool does, and which layer has which form.
@@ -853,7 +919,9 @@ class GeoditDock(QDockWidget):
     def _update_sync_hint(self) -> None:
         project = self._shown_project
         editable = project is not None and project.can_edit
-        if self._area_blocked:
+        if self._area_blocked and project is not None and project.all_areas:
+            text = "Changes you already saved still upload; nothing downloads until a survey area is uploaded."
+        elif self._area_blocked:
             text = "Changes you already saved still upload; nothing downloads until an area is assigned to you."
         elif not self.auto_sync.isChecked():
             text = (
@@ -887,17 +955,28 @@ class GeoditDock(QDockWidget):
         self._shown_project = project
         self.project_title.setText(project.name)
         self.project_role.set(project.role_label, role_tone(project.role))
-        if self._area_blocked:
+        if self._area_blocked and project.all_areas:
+            text = "Read-only — this project has no survey area."
+        elif self._area_blocked:
             text = "Read-only — no survey area is assigned to you in this project."
         elif not project.can_edit:
             text = "View only — your role can't edit map features in this project (Settings → Web access)."
         elif not project.can_delete:
             text = "You can add and edit features, but not delete them."
+        elif project.all_areas:
+            text = "All survey areas sync, not only those assigned to you."
         else:
             text = ""  # full access: nothing to point out
         self.access_label.setText(text)
         self.access_box.setVisible(bool(text))
         self.access_icon.setVisible(self._area_blocked or not project.can_edit)
+        self.full_action.setToolTip(_FULL_ALL_TIP if project.all_areas else _FULL_TIP)
+        shown = project.may_sync_all_areas  # the server offers it to the owner only
+        if self.all_btn.isHidden() == shown:
+            self.all_btn.setVisible(shown)
+            self.header_tools.refit()
+            self.header_row.refit()
+        self._paint_all_areas()
         self._update_sync_hint()
 
     # ================================================================ API
@@ -953,10 +1032,14 @@ class GeoditDock(QDockWidget):
             item.setData(SUBTITLE_ROLE, self._project_subtitle(p))
             item.setData(PILL_ROLE, (p.role_label, role_tone(p.role)))
             if p.area_blocker:
-                # Listed, but not openable: QGIS syncs only the polygons assigned to you.
+                # Listed, but not openable: QGIS syncs only the polygons assigned
+                # to you — unless the owner opens it with all of them.
                 item.setData(DOT_ROLE, "warning")
                 item.setData(SUBTITLE_TONE_ROLE, "warning")
-                item.setToolTip(self._blocked_text(p))
+                if p.can_open_with_all_areas:
+                    item.setToolTip(f"{p.name}\n{p.area_label}\nClick to open it with all its survey areas.")
+                else:
+                    item.setToolTip(self._blocked_text(p))
             else:
                 item.setData(CHEVRON_ROLE, True)
                 item.setToolTip(f"{p.name}\n{p.role_label} · {p.access_label}\nClick to open.")
@@ -994,6 +1077,18 @@ class GeoditDock(QDockWidget):
         if hidden.no_access:
             parts.append(f"{plural(hidden.no_access, 'project')} hidden: the Map page is turned off for your role.")
         return "\n".join(parts)
+
+    # ------------------------------------------------------------ All areas
+    def _all_areas_clicked(self) -> None:
+        self.c.set_all_areas(self.all_btn.isChecked())
+        self._paint_all_areas()  # as the controller left it: unchanged when the switch was cancelled
+
+    def _paint_all_areas(self) -> None:
+        on = self._shown_project is not None and self._shown_project.all_areas
+        self.all_btn.blockSignals(True)
+        self.all_btn.setChecked(on)
+        self.all_btn.blockSignals(False)
+        self.all_btn.setIcon(line_icon("layers", self.theme.accent_text if on else self.theme.text, 16))
 
     # ------------------------------------------------------------ the Data tool
     def _form_clicked(self) -> None:

@@ -37,9 +37,12 @@ def sync_status(
     pending: Optional[int],
     can_edit: bool,
     area_blocked: bool,
+    all_areas: bool = False,
 ) -> Status:
     """``last_synced``: when a sync last completed (None: never). ``pending``:
-    local changes waiting to upload, as that sync counted them (None: unknown)."""
+    local changes waiting to upload, as that sync counted them (None: unknown).
+    ``all_areas``: the owner syncs every survey area, so a blocked area means
+    the project has none."""
     when = f"Last synced {clock_text(last_synced)}" if last_synced is not None else "Not synced yet"
     waiting = f"{plural(pending, 'change')} waiting to upload" if pending else ""
     detail = " · ".join(part for part in (when, waiting) if part)
@@ -48,7 +51,7 @@ def sync_status(
     if outcome == RATE_LIMITED:
         return "paused", "Waiting for the server", detail
     if area_blocked:
-        return "paused", "No survey area assigned", detail
+        return "paused", "No survey area" if all_areas else "No survey area assigned", detail
     if outcome == PLAN_EXPIRED:
         return "paused", "Uploads paused", detail
     if pending and not can_edit:

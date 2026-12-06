@@ -13,7 +13,9 @@ pulling first.
 
 Mirrors the Android client (geodit-mobile-v3 ``SyncFeaturesUseCase`` /
 ``UploadFeatureUseCase`` / ``SurveyAreaGuard``) against the api-v2
-``mobile/*`` map endpoints.
+``mobile/*`` map endpoints. The owner may sync every survey area instead of
+those assigned to them (``SyncContext.all_areas``, api-v2 ``scope=all``): the
+same tick over a wider polygon set.
 """
 
 from __future__ import annotations
@@ -22,11 +24,12 @@ import contextlib
 import os
 import time
 import traceback
+from dataclasses import dataclass
 from typing import Dict, List, Optional, Set, Tuple
 
 from osgeo import ogr
 
-from ..core.fetchplan import feat_list_fetch_plan
+from ..core.fetchplan import all_areas_fetch_plan, feat_list_fetch_plan
 from ..core.ops import LocalRow, chunk_ops, create_op, delete_op, hold_reason, payload_sha1, update_op
 from ..core.results import bucket_results
 from ..core.schema import LayerInfo, SurveyAreaInfo, fold_attrs, parse_shp_list
@@ -47,13 +50,42 @@ from ..net.errors import (
 from ..store import paths
 from ..store.gpkg import StoreError, open_gpkg
 from ..store.layer_store import STATE_ACTIVE, STATE_ORPHANED, LayerStore
-from ..store.project_store import ProjectStore, SurveyPolygon
+from ..store.project_store import SCOPE_ALL, SCOPE_ASSIGNED, ProjectStore, SurveyPolygon, survey_row_digest
 from .context import CancelFn, EventFn, LayerEvent, LayerReport, ProgressFn, SyncContext, SyncReport
 
 ATTR_IDS_PER_CALL = 100
 # A create or a geometry change syncs when it touches the assigned area: the
 # same test `feat-list` uses to deliver a feature (it intersects a polygon).
 OUTSIDE_AREA = "Outside your survey area — at least part of it must be inside your survey area to sync"
+# The same with every survey area synced (the owner's All areas).
+OUTSIDE_ANY_AREA = "Outside every survey area — at least part of it must be inside a survey area to sync"
+NO_SURVEY_AREA_YET = "This project has no survey area yet — features can't be added or moved from QGIS"
+NO_AREA_ASSIGNED = "No survey area is assigned to you — features can't be added or moved"
+# api-v2's 403 ``code`` for ``scope=all`` from anyone but the project owner.
+ALL_AREAS_DENIED = "all_areas_denied"
+# With all areas, a delta read finds new and changed polygons, but nothing marks
+# a deleted one (or a field deleted and added again): the area is read whole
+# at least this often.
+AREA_FULL_READ_MS = 60 * 60 * 1000
+
+
+@dataclass
+class _Area:
+    """The survey area a tick syncs against."""
+
+    fence: object  # OGR geometry: the union of the stored polygons; None if there are none
+    geometry_changed: bool
+    ids: Optional[List[int]]  # the polygons to pull for; None while blocked (pull nothing)
+    poly_digests: Dict[int, str]  # polygon id -> digest of its geometry
+    reshaped: Set[int]  # polygons whose geometry this tick's read changed
+    geo_digest: str  # the stored polygons' geometry, as one digest
+
+
+@dataclass
+class _AreaRead:
+    polys: List[SurveyPolygon]
+    started_ms: int
+    watermark: int  # where a delta read of what this read saw may start
 
 
 class Canceled(Exception):
@@ -85,6 +117,7 @@ class SyncEngine:
         self._stores: Dict[int, LayerStore] = {}
         self._project: Optional[ProjectStore] = None
         self._warnings: List[str] = []
+        self._outside = OUTSIDE_AREA
 
     # ----------------------------------------------------------------- entry
     def run(self) -> SyncReport:
@@ -110,7 +143,12 @@ class SyncEngine:
             report.error_kind, report.error = "network", exc.message
         except ServerError as exc:
             report.error_kind, report.error = "server", exc.message
-        except (PermissionDenied, NotFound) as exc:
+        except PermissionDenied as exc:
+            # Only the owner may sync all areas: the plugin falls back to the
+            # assigned ones, where a plain 403 closes the project.
+            kind = "all_areas_denied" if exc.code == ALL_AREAS_DENIED else "forbidden"
+            report.error_kind, report.error = kind, exc.message
+        except NotFound as exc:
             report.error_kind, report.error = "forbidden", exc.message
         except ApiError as exc:
             report.error_kind, report.error = "server", exc.message
@@ -156,9 +194,12 @@ class SyncEngine:
         self._check_canceled()
         started = self._lap(report, "layers", started)
 
-        self._progress(10, "Survey area")
-        fence, geometry_changed, assigned, reshaped = self._sync_survey_area(survey_area, report)
+        self._progress(10, "Survey areas" if ctx.all_areas else "Survey area")
+        area = self._sync_survey_area(survey_area, report)
+        fence = area.fence
         report.area_checked = True
+        report.sa_scope = self._project.scope()
+        self._outside = OUTSIDE_ANY_AREA if report.sa_scope == SCOPE_ALL else OUTSIDE_AREA
         self._emit(
             LayerEvent(
                 ctx.project_id,
@@ -166,6 +207,7 @@ class SyncEngine:
                 area_blocked=report.area_blocked,
                 no_survey_area=report.no_survey_area,
                 survey_area_changed=report.survey_area_changed,
+                sa_scope=report.sa_scope,
             )
         )
         self._check_canceled()
@@ -201,13 +243,12 @@ class SyncEngine:
                 # fields' values would be dropped and the watermark moved past them.
                 layer_report.pull_skipped_unsaved = True
                 continue
-            if assigned is not None:  # None: no area assigned — keep what we have, pull nothing
+            if area.ids is not None:  # None: no area assigned — keep what we have, pull nothing
                 if survey_area is None:
                     raise RuntimeError("survey area missing while an area is assigned")
-                self._pull_layer(info, store, survey_area.id, assigned, reshaped, layer_report)
-                if geometry_changed and not layer_report.created:
-                    layer_report.pruned = store.prune_outside(fence)
-                    layer_report.rows_changed = layer_report.rows_changed or bool(layer_report.pruned)
+                self._pull_layer(info, store, survey_area.id, area, layer_report)
+                if not layer_report.pull_skipped_unsaved:  # editing began mid-pull: the next tick prunes
+                    self._prune_layer(store, area, layer_report)
             discarded = store.run_pending_discards()
             if discarded:
                 layer_report.discarded_now += discarded
@@ -325,60 +366,159 @@ class SyncEngine:
                 layer_report.rows_changed = True
 
     # ----------------------------------------------------------- survey area
-    def _sync_survey_area(self, sa: Optional[SurveyAreaInfo], report: SyncReport):
-        """Full drain every tick: the list has no delete markers and assigning
-        a polygon changes no ``edited_on``, so only a full snapshot is correct.
+    def _sync_survey_area(self, sa: Optional[SurveyAreaInfo], report: SyncReport) -> _Area:
+        """Mirror this tick's survey area into ``project.gpkg``.
 
-        No polygon for the user (no survey area, or none assigned to them —
-        the client can't tell the two apart) blocks the area: the last-known
-        polygons stay in ``project.gpkg`` so changes already made are still
-        checked against them and uploaded, and nothing is pulled or pruned
-        (the watermark and drained polygons stay put, so a reassignment
-        resumes incrementally). Returns ``(fence, geometry_changed, assigned,
-        reshaped)``; ``assigned`` is ``None`` while blocked."""
+        Assigned areas: a full read every tick — the list has no delete markers
+        and assigning a polygon changes no ``edited_on``, so only a full
+        snapshot is correct.
+
+        All areas (the owner, api-v2 ``scope=all``): assignments play no part,
+        so one delta read since the last read finds every new, reshaped,
+        completed or re-attributed polygon. If it returns any such row, the
+        area is read whole again, as it is every hour (a deleted polygon has
+        no marker, nor has a field deleted and added again), on Sync now and
+        on opening; otherwise what is stored stands.
+
+        No polygon (no survey area, none assigned to the user — the client
+        can't tell the two apart — or, with all areas, none at all) blocks the
+        area: the last-known polygons stay in ``project.gpkg`` so changes
+        already made are still checked against them and uploaded, and nothing
+        is pulled or pruned (the watermark and drained polygons stay put, so a
+        reassignment resumes incrementally). The stored scope and the delta's
+        starting point change only with polygons."""
         project = self._project
         if project is None:
             raise RuntimeError("no project store is open")
-        polys: List[SurveyPolygon] = []
+        all_areas = self.ctx.all_areas
+        if sa is not None and all_areas and not self._full_area_read_due(sa) and self._area_unchanged(sa):
+            return self._area(False, project.assigned_ids(), set())
+        read: Optional[_AreaRead] = None
         if sa is None:
             report.no_survey_area = True
         else:
-            polys = self._drain_survey_area(sa, report)
-            report.no_assignment = not polys
-        if not polys:
+            read = self._read_survey_area(sa, report)
+            if not read.polys:
+                if all_areas:
+                    report.no_survey_area = True
+                else:
+                    report.no_assignment = True
+        if read is None or not read.polys:
             report.area_blocked = True
-            return project.fence(), False, None, set()
+            return _Area(project.fence(), False, None, {}, set(), "")
         if sa is None:
             raise RuntimeError("survey-area layer missing while polygons were read")
-        geometry_changed, anything_changed, reshaped = project.replace_survey_area(polys, sa.attr_keys)
+        geometry_changed, anything_changed, reshaped = project.replace_survey_area(read.polys, sa.attr_keys)
         report.survey_area_changed = anything_changed
-        return project.fence(), geometry_changed, [p.gid for p in polys], reshaped
+        scope: Dict[str, object] = {"sa_scope": SCOPE_ALL if all_areas else SCOPE_ASSIGNED, "sa_id": str(sa.id)}
+        if all_areas:
+            scope["sa_all_watermark"] = str(read.watermark)
+            scope["sa_full_at"] = str(read.started_ms)
+            scope["sa_row_digests"] = {str(p.gid): survey_row_digest(p, sa.attr_keys) for p in read.polys}
+        else:
+            scope.update(sa_all_watermark="", sa_full_at="", sa_row_digests="")
+        project.set_meta(scope)
+        return self._area(geometry_changed, [p.gid for p in read.polys], reshaped)
 
-    def _drain_survey_area(self, sa: SurveyAreaInfo, report: SyncReport) -> List[SurveyPolygon]:
-        polys: List[SurveyPolygon] = []
+    def _area(self, geometry_changed: bool, ids: List[int], reshaped: Set[int]) -> _Area:
+        project = self._project
+        if project is None:
+            raise RuntimeError("no project store is open")
+        return _Area(
+            fence=project.fence(),
+            geometry_changed=geometry_changed,
+            ids=ids,
+            poly_digests=project.poly_digests(),
+            reshaped=reshaped,
+            geo_digest=project.meta("sa_geo_digest") or "",
+        )
+
+    def _full_area_read_due(self, sa: SurveyAreaInfo) -> bool:
+        """With all areas: whether this tick must read the whole survey area
+        rather than what changed since the last read."""
+        project = self._project
+        if project is None:
+            raise RuntimeError("no project store is open")
+        if self.ctx.full_resync or self.ctx.fresh_area:
+            return True
+        if project.meta("sa_scope") != SCOPE_ALL or project.meta("sa_id") != str(sa.id):
+            return True  # the stored polygons are the assigned ones, or another survey area's
+        if project.meta_json("sa_keys", None) != list(sa.attr_keys):
+            return True  # a field came or went: every row's values change
+        if not isinstance(project.meta_json("sa_row_digests", None), dict):
+            return True
+        watermark, full_at = _opt_int(project.meta("sa_all_watermark")), _opt_int(project.meta("sa_full_at"))
+        if watermark is None or full_at is None:
+            return True
+        return not 0 <= self.client.clock.now_ms() - full_at < AREA_FULL_READ_MS
+
+    def _area_unchanged(self, sa: SurveyAreaInfo) -> bool:
+        """One delta read since the stored watermark: ``True`` when every row it
+        returns is as stored (the watermark's margin sends recent ones again),
+        and the next delta starts later. A row that differs — new, reshaped,
+        completed, re-attributed — gives ``False``: read the area whole."""
+        project = self._project
+        if project is None:
+            raise RuntimeError("no project store is open")
+        stored = project.meta_json("sa_row_digests", {})
+        since = int(project.meta("sa_all_watermark") or 0)
+        started = self.client.clock.now_ms()
+        marks: List[Optional[int]] = []
         cursor: Optional[str] = None
         while True:
             self._check_canceled()
-            page = self.client.sa_feat_page(self.ctx.project_id, sa.id, cursor)
-            ids = [int(r["id"]) for r in page.results]
-            attrs: Dict[int, Dict[str, str]] = {}
-            if sa.attr_keys:
-                rows: List[dict] = []
-                for i in range(0, len(ids), ATTR_IDS_PER_CALL):
-                    rows += self.client.sa_feat_attrs(self.ctx.project_id, sa.id, ids[i : i + ATTR_IDS_PER_CALL])
-                attrs = fold_attrs(rows)
-            for r in page.results:
-                try:
-                    wkb = to_multi(hex_to_wkb2d(r.get("geom") or ""))
-                except WkbError:
-                    report.warnings.append(f"Survey area polygon {r.get('id')} has unreadable geometry; skipped.")
-                    continue
-                gid = int(r["id"])
-                polys.append(SurveyPolygon(gid, wkb, bool(r.get("completed")), attrs.get(gid, {})))
+            page = self.client.sa_feat_page(self.ctx.project_id, sa.id, cursor, all_areas=True, last_fetched=since)
+            marks.append(page.watermark)
+            for gid, poly in self._survey_rows(sa, page.results):
+                # An unreadable row stored before has changed; one never stored was skipped then too.
+                if stored.get(str(gid)) != (None if poly is None else survey_row_digest(poly, sa.attr_keys)):
+                    return False
             if not page.cursor:
                 break
             cursor = page.cursor
-        return polys
+        project.set_meta({"sa_all_watermark": str(next_watermark(started, marks))})
+        return True
+
+    def _read_survey_area(self, sa: SurveyAreaInfo, report: SyncReport) -> _AreaRead:
+        """Every polygon the user syncs: those assigned to them, or with all
+        areas every polygon of the survey area."""
+        polys: List[SurveyPolygon] = []
+        started = self.client.clock.now_ms()
+        marks: List[Optional[int]] = []
+        cursor: Optional[str] = None
+        while True:
+            self._check_canceled()
+            page = self.client.sa_feat_page(self.ctx.project_id, sa.id, cursor, all_areas=self.ctx.all_areas)
+            marks.append(page.watermark)
+            for gid, poly in self._survey_rows(sa, page.results):
+                if poly is None:
+                    report.warnings.append(f"Survey area polygon {gid} has unreadable geometry; skipped.")
+                else:
+                    polys.append(poly)
+            if not page.cursor:
+                break
+            cursor = page.cursor
+        return _AreaRead(polys, started, next_watermark(started, marks))
+
+    def _survey_rows(self, sa: SurveyAreaInfo, rows: List[dict]) -> List[Tuple[int, Optional[SurveyPolygon]]]:
+        """A page of survey-area rows with their fields: ``(id, polygon)``, the
+        polygon ``None`` when its geometry can't be read."""
+        ids = [int(r["id"]) for r in rows]
+        attrs: Dict[int, Dict[str, str]] = {}
+        if sa.attr_keys:
+            attr_rows: List[dict] = []
+            for i in range(0, len(ids), ATTR_IDS_PER_CALL):
+                attr_rows += self.client.sa_feat_attrs(self.ctx.project_id, sa.id, ids[i : i + ATTR_IDS_PER_CALL])
+            attrs = fold_attrs(attr_rows)
+        out: List[Tuple[int, Optional[SurveyPolygon]]] = []
+        for r, gid in zip(rows, ids):
+            try:
+                wkb = to_multi(hex_to_wkb2d(r.get("geom") or ""))
+            except WkbError:
+                out.append((gid, None))
+                continue
+            out.append((gid, SurveyPolygon(gid, wkb, bool(r.get("completed")), attrs.get(gid, {}))))
+        return out
 
     # ------------------------------------------------------------------ push
     def _geometry_problem(self, wkb: Optional[bytes], g_type: int, fence, check_fence: bool) -> Optional[str]:
@@ -396,7 +536,7 @@ class SyncEngine:
         if not geom.IsValid():
             return "Geometry is invalid (for example self-intersecting) — fix it in QGIS"
         if check_fence and fence is not None and not fence.Intersects(geom):
-            return OUTSIDE_AREA
+            return self._outside
         return None
 
     def _push_layer(self, info: LayerInfo, store: LayerStore, fence, has_survey_area: bool, report: SyncReport) -> None:
@@ -405,15 +545,12 @@ class SyncEngine:
         g_type = int(info.g_type or 0)
         # QGIS syncs only what touches the user's assigned survey area — for
         # everyone, as on Android (the team "offsite" flag only relaxes
-        # Android's GPS-distance check, which the plugin doesn't have). With no
-        # survey area (or nothing assigned, and nothing assigned before) new and
-        # moved features can't be placed; attribute-only edits still go out.
+        # Android's GPS-distance check, which the plugin doesn't have) — or,
+        # with the owner's All areas, any survey area. With no survey area (or
+        # nothing assigned, and nothing assigned before) new and moved
+        # features can't be placed; attribute-only edits still go out.
         if fence is None:
-            no_area = (
-                "This project has no survey area yet — features can't be added or moved from QGIS"
-                if not has_survey_area
-                else "No survey area is assigned to you — features can't be added or moved"
-            )
+            no_area = NO_SURVEY_AREA_YET if not has_survey_area or ctx.all_areas else NO_AREA_ASSIGNED
         else:
             no_area = None
 
@@ -537,16 +674,18 @@ class SyncEngine:
         info: LayerInfo,
         store: LayerStore,
         survey_area_id: int,
-        assigned: List[int],
-        reshaped: Set[int],
+        area: _Area,
         layer_report: LayerReport,
     ) -> None:
         ctx = self.ctx
         g_type = int(info.g_type or 0)
+        ids = area.ids or []
         watermark = None if ctx.full_resync else store.watermark()
-        # A reshaped polygon covers features whose edited_on didn't move:
-        # fetch it again in full, like a newly assigned one.
-        plan = feat_list_fetch_plan(assigned, store.drained_geoms() - set(reshaped), watermark)
+        drained = self._drained(store, area)
+        if ctx.all_areas:
+            plan = all_areas_fetch_plan(ids, drained, watermark)
+        else:
+            plan = feat_list_fetch_plan(ids, drained, watermark)
         pull_start = self.client.clock.now_ms()
         server_marks: List[Optional[int]] = []  # each page's own next `last_fetched` (api-v2 W2)
         seen: Optional[Set[int]] = set() if ctx.full_resync else None
@@ -567,6 +706,7 @@ class SyncEngine:
                     g_type=g_type,
                     last_fetched=fetch.last_fetched or 0,
                     cursor=cursor,
+                    all_areas=ctx.all_areas,
                 )
                 server_marks.append(page.watermark)
                 if page.results:
@@ -578,7 +718,40 @@ class SyncEngine:
             removed = store.ghost_cleanup(seen)
             layer_report.removed_remote += removed
             layer_report.rows_changed = layer_report.rows_changed or bool(removed)
-        store.finish_pull(next_watermark(pull_start, server_marks), assigned)
+        store.finish_pull(next_watermark(pull_start, server_marks), {g: area.poly_digests.get(g, "") for g in ids})
+
+    @staticmethod
+    def _drained(store: LayerStore, area: _Area) -> Set[int]:
+        """The polygons whose every feature this layer holds: drained, and not
+        reshaped since — a reshaped polygon covers features whose edited_on
+        didn't move, so they are fetched in full again, like a new polygon's."""
+        known = store.drained_digests()
+        if known is None:  # an older file kept only the ids: this tick's reshapes are all it can know of
+            return store.drained_geoms() - area.reshaped
+        return {g for g, digest in known.items() if digest == area.poly_digests.get(g)}
+
+    def _prune_layer(self, store: LayerStore, area: _Area, layer_report: LayerReport) -> None:
+        """Drop the layer's unmodified rows outside the survey area once its
+        polygons' geometry changed — also on a later tick when the change came
+        while this layer couldn't be pruned (unsaved edits, a cancel)."""
+        stored = store.meta("fence_digest") or ""
+        if layer_report.created:
+            due = False
+        elif not stored:
+            due = area.geometry_changed  # a file from before the digest
+        else:
+            due = stored != area.geo_digest
+        if due:
+            if area.fence is None:  # polygons exist, but their union failed: never prune everything
+                self._warnings.append(
+                    f"{store.meta('name') or store.shp_id}: the survey area's outline couldn't be computed; "
+                    "features outside it stay until the next sync."
+                )
+                return
+            layer_report.pruned = store.prune_outside(area.fence)
+            layer_report.rows_changed = layer_report.rows_changed or bool(layer_report.pruned)
+        if stored != area.geo_digest:
+            store.set_meta({"fence_digest": area.geo_digest})
 
     def _apply_page(
         self, info: LayerInfo, store: LayerStore, g_type: int, rows, layer_report: LayerReport, seen
@@ -619,3 +792,10 @@ class SyncEngine:
         layer_report.removed_remote += outcome.deleted
         layer_report.discarded_now += outcome.discarded
         layer_report.rows_changed = layer_report.rows_changed or outcome.rows_changed
+
+
+def _opt_int(raw: Optional[str]) -> Optional[int]:
+    try:
+        return int(raw) if raw not in (None, "") else None
+    except (TypeError, ValueError):
+        return None

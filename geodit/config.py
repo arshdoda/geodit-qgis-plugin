@@ -131,6 +131,22 @@ class Config:
     def set_worker_id(self, base_url: str, user_id: int, worker_id: int) -> None:
         self._set(f"worker/{server_key(base_url)}/{int(user_id)}", int(worker_id))
 
+    # ------------------------------------------------------------- all areas
+    def all_areas(self, base_url: str, user_id: int, project_id: int) -> bool:
+        """The owner chose to sync every survey area of this project."""
+        return bool(self._get(self._all_areas_key(base_url, user_id, project_id), False, bool))
+
+    def set_all_areas(self, base_url: str, user_id: int, project_id: int, on: bool) -> None:
+        key = self._all_areas_key(base_url, user_id, project_id)
+        if on:
+            self._set(key, True)
+        else:
+            self._s.remove(_PREFIX + key)
+
+    @staticmethod
+    def _all_areas_key(base_url: str, user_id: int, project_id: int) -> str:
+        return f"allareas/{server_key(base_url)}/{int(user_id)}/{int(project_id)}"
+
     # ------------------------------------------------------------ remembered
     def remembered(self, base_url: str) -> Optional[RememberedUser]:
         key = f"session/{server_key(base_url)}/"

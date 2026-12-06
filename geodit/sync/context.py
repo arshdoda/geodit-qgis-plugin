@@ -55,6 +55,11 @@ class SyncContext:
     can_edit: bool = True  # add and edit features
     can_delete: bool = True  # delete features — when off, local deletes are restored
     discard_local: bool = False  # "Discard unsynced changes": revert every layer to the server copy
+    # The owner syncs every survey area (api-v2 ``scope=all``), not only those
+    # assigned to them; the plugin sets it only with the server's say-so.
+    all_areas: bool = False
+    # Read the whole survey area this tick, not a delta (Sync now, opening).
+    fresh_area: bool = False
 
 
 @dataclass
@@ -89,11 +94,13 @@ class SyncReport:
     ok: bool = False
     busy: bool = False  # another QGIS instance is syncing this project
     canceled: bool = False
-    # session_expired | plan_expired | rate_limited | network | server | forbidden | store | unknown
+    # session_expired | plan_expired | rate_limited | network | server | forbidden
+    # | all_areas_denied (only the owner may sync all areas) | store | unknown
     error_kind: Optional[str] = None
     error: Optional[str] = None
     retry_after_s: Optional[int] = None
     plan_expired: bool = False
+    # No survey area — with all areas, also one with no polygon.
     no_survey_area: bool = False
     no_assignment: bool = False
     # No survey-area polygon is assigned to the user (either of the two above):
@@ -102,6 +109,9 @@ class SyncReport:
     area_blocked: bool = False
     area_checked: bool = False  # the survey-area step ran: the two flags above are this tick's answer
     survey_area_changed: bool = False
+    # Which polygons ``project.gpkg`` holds after the tick: "all" | "assigned"
+    # ("" when the survey-area step didn't run). Names the survey-area layer.
+    sa_scope: str = ""
     permission_denied: bool = False  # the server refused changes: permissions may have changed
     server_offset_ms: int = 0
     layers: Dict[int, LayerReport] = field(default_factory=dict)
@@ -156,6 +166,7 @@ class LayerEvent:
     area_blocked: bool = False
     no_survey_area: bool = False
     survey_area_changed: bool = False
+    sa_scope: str = ""  # as ``SyncReport.sa_scope``
 
 
 ProgressFn = Callable[[float, str], None]

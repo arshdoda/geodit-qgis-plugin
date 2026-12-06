@@ -15,7 +15,7 @@ from __future__ import annotations
 import math
 from typing import List, Optional, Sequence, Tuple
 
-from qgis.PyQt.QtCore import QPointF, QRect, QRectF, QSize, Qt, QTimer, pyqtSignal
+from qgis.PyQt.QtCore import QEvent, QPointF, QRect, QRectF, QSize, Qt, QTimer, pyqtSignal
 from qgis.PyQt.QtGui import (
     QColor,
     QFont,
@@ -211,8 +211,13 @@ class SplitRow(QWidget):
         width = max(self.lead.minimumSizeHint().width(), self.tail.minimumSizeHint().width())
         return QSize(width, super().minimumSizeHint().height())
 
-    def resizeEvent(self, event) -> None:  # noqa: N802 - Qt API
-        fits = self._fits(self.width())
+    def refit(self) -> None:
+        """Decide again at the current width: ``tail`` was shown, hidden or
+        changed its width (otherwise only a resize decides)."""
+        self._fit(self.width())
+
+    def _fit(self, width: int) -> None:
+        fits = self._fits(width)
         direction = QBoxLayout.Direction.LeftToRight if fits else QBoxLayout.Direction.TopToBottom
         if self._box.direction() != direction:
             self._box.setDirection(direction)
@@ -221,7 +226,20 @@ class SplitRow(QWidget):
             self._box.setAlignment(self.tail, self._tail_alignment(fits))
             self._align_tail_text(fits)
             self.updateGeometry()
+
+    def resizeEvent(self, event) -> None:  # noqa: N802 - Qt API
+        self._fit(self.width())
         super().resizeEvent(event)
+
+    def event(self, event) -> bool:
+        handled = super().event(event)
+        if event.type() == QEvent.Type.LayoutRequest:
+            # A child changed size: another project's name, a button shown or
+            # hidden. Qt passes a change up one layout per event-loop pass, so
+            # a label deep in ``lead`` reaches this row only now, after a
+            # refit() at the change itself read its old width.
+            self._fit(self.width())
+        return handled
 
 
 class NameLabel(QLabel):
@@ -387,13 +405,32 @@ class FlowRow(QWidget):
     def stacked(self) -> bool:
         return self._box.direction() == QBoxLayout.Direction.TopToBottom
 
-    def resizeEvent(self, event) -> None:  # noqa: N802 - Qt API
-        fits = self.width() >= self._row_width()
+    def refit(self) -> None:
+        """Decide again at the current width: a widget was shown or hidden."""
+        self._fit(self.width())
+        self.updateGeometry()
+
+    def _fit(self, width: int) -> None:
+        fits = width >= self._row_width()
         direction = QBoxLayout.Direction.LeftToRight if fits else QBoxLayout.Direction.TopToBottom
         if self._box.direction() != direction:
             self._box.setDirection(direction)
             self.updateGeometry()
+
+    def resizeEvent(self, event) -> None:  # noqa: N802 - Qt API
+        self._fit(self.width())
         super().resizeEvent(event)
+
+
+class ButtonRow(FlowRow):
+    """A ``FlowRow`` of buttons that reads as wide as its buttons on one line
+    even while it stacks them: what a ``SplitRow`` measures to decide whether
+    the row fits beside its lead. Stacked buttons beside a name would squeeze
+    it; under the name, the row gets the width to lay them out again."""
+
+    def sizeHint(self) -> QSize:  # noqa: N802 - Qt API
+        margins = self.contentsMargins()
+        return QSize(self._row_width() + margins.left() + margins.right(), super().sizeHint().height())
 
 
 def _rounded(rect: QRectF, radius: float) -> QPainterPath:

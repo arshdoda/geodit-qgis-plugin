@@ -1,5 +1,9 @@
-"""Per-project store (``project.gpkg``): the caller's assigned survey-area
-polygons (read-only in QGIS) plus project-level sync metadata."""
+"""Per-project store (``project.gpkg``): the survey-area polygons the caller
+syncs (read-only in QGIS) plus project-level sync metadata.
+
+The polygons are those assigned to the caller, or — the owner's All areas —
+every polygon of the survey area: ``sa_scope`` says which the last read stored
+(``SCOPE_ASSIGNED`` for a file from before it)."""
 
 from __future__ import annotations
 
@@ -13,12 +17,14 @@ from osgeo import ogr
 
 from ..core.colmap import extend_colmap
 from . import ddl
-from .gpkg import check_ogr, exec_sql, open_gpkg, query, sql_int_list, sql_str, transaction
+from .gpkg import check_ogr, exec_sql, open_gpkg, query, quiet_gdal, sql_int_list, sql_str, transaction
 
 SURVEY_AREA_TABLE = "survey_area"
 # The Android guard buffers the fence by 1e-9° (~0.1 mm) to absorb float noise
 # on boundary-touching geometry (geodit-mobile-v3 SurveyAreaGuard.kt).
 FENCE_TOLERANCE_DEG = 1e-9
+SCOPE_ASSIGNED = "assigned"  # the polygons assigned to the caller
+SCOPE_ALL = "all"  # every polygon of the survey area (the owner's All areas)
 
 
 @dataclass
@@ -27,6 +33,20 @@ class SurveyPolygon:
     wkb: bytes  # 2D Multi* WKB
     completed: bool
     attrs: Mapping[str, Optional[str]]
+
+
+def survey_row_digest(poly: SurveyPolygon, keys: Sequence[str]) -> str:
+    """What one survey-area row shows, as a digest: its geometry, ``completed``
+    and each field's value, a blank one counting as none (as the table keeps
+    it). Both sides of a comparison come from the server's rows, never from
+    the table, so GDAL's round trip can't make them differ."""
+    digest = hashlib.sha1(f"{int(poly.completed)}:".encode() + poly.wkb, usedforsecurity=False)
+    digest.update(json.dumps([[k, _cell(poly.attrs.get(k))] for k in keys]).encode())
+    return digest.hexdigest()
+
+
+def _cell(value) -> Optional[str]:
+    return None if value in (None, "") else str(value)
 
 
 class ProjectStore:
@@ -75,7 +95,17 @@ class ProjectStore:
 
     # ---------------------------------------------------------- survey area
     def assigned_ids(self) -> List[int]:
+        """The ids of the stored polygons (all of them, with all areas)."""
         return [int(g) for g in self.meta_json("assigned_ids", [])]
+
+    def scope(self) -> str:
+        """Which polygons the last read stored: ``SCOPE_ALL`` or ``SCOPE_ASSIGNED``."""
+        return SCOPE_ALL if self.meta("sa_scope") == SCOPE_ALL else SCOPE_ASSIGNED
+
+    def poly_digests(self) -> Dict[int, str]:
+        """``{polygon id: digest of its geometry}`` for the stored polygons."""
+        raw = self.meta_json("sa_poly_digests", {})
+        return {int(g): str(d) for g, d in raw.items()} if isinstance(raw, dict) else {}
 
     def _ensure_columns(self, keys: Sequence[str]) -> Dict[str, str]:
         colmap = extend_colmap(self.meta_json("sa_colmap", {}), keys)
@@ -169,8 +199,10 @@ class ProjectStore:
         return geometry_changed, True, reshaped
 
     def fence(self):
-        """Union of the assigned polygons, buffered by the Android tolerance —
-        an OGR geometry, or ``None`` when nothing is assigned."""
+        """Union of the stored polygons, buffered by the Android tolerance — an
+        OGR geometry, or ``None`` when there are none. An invalid polygon (a
+        self-intersecting one drawn on the web) is made valid first: as it is,
+        it would fail the whole union."""
         lyr = self.ds.GetLayerByName(SURVEY_AREA_TABLE)
         collection = ogr.Geometry(ogr.wkbMultiPolygon)
         lyr.ResetReading()
@@ -178,14 +210,41 @@ class ProjectStore:
         while feat is not None:
             geom = feat.GetGeometryRef()
             if geom is not None and not geom.IsEmpty():
-                for i in range(geom.GetGeometryCount()):
-                    collection.AddGeometry(geom.GetGeometryRef(i))
+                with quiet_gdal():  # GEOS says why a polygon is invalid: once a tick, nobody to read it
+                    valid = geom if geom.IsValid() else _made_valid(geom)
+                for part in _polygons(valid):
+                    collection.AddGeometry(part)
             feat = lyr.GetNextFeature()
         if collection.IsEmpty():
             return None
         union = collection.UnionCascaded()
         if union is None:
+            union = collection.Buffer(0)
+        if union is None or union.IsEmpty():
             return None
         if not union.IsValid():
             union = union.Buffer(0)
         return union.Buffer(FENCE_TOLERANCE_DEG)
+
+
+def _made_valid(geom):
+    """``geom`` made valid (GEOS MakeValid keeps every lobe of a bowtie, where
+    ``Buffer(0)`` drops one); as it was when that fails."""
+    try:
+        fixed = geom.MakeValid()
+    except Exception:  # noqa: BLE001 - GDAL built without it: keep the polygon
+        fixed = None
+    return fixed if fixed is not None else geom
+
+
+def _polygons(geom) -> List:
+    """The polygons in ``geom`` — what MakeValid returns can mix in lines and points."""
+    flat = ogr.GT_Flatten(geom.GetGeometryType())
+    if flat == ogr.wkbPolygon:
+        return [] if geom.IsEmpty() else [geom]
+    if flat in (ogr.wkbMultiPolygon, ogr.wkbGeometryCollection):
+        out: List = []
+        for i in range(geom.GetGeometryCount()):
+            out += _polygons(geom.GetGeometryRef(i))
+        return out
+    return []
