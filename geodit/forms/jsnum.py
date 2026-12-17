@@ -84,11 +84,6 @@ def js_number(value: Any) -> float:
     return NAN
 
 
-def js_number_of_null(value: Any) -> float:
-    """``Number(value)`` where ``None`` is JSON ``null`` (0), not ``undefined``."""
-    return 0.0 if value is None else js_number(value)
-
-
 def is_finite(value: Any) -> bool:
     """``Number.isFinite(value)`` — no coercion: only a finite number passes."""
     return is_number(value) and math.isfinite(as_float(value))

@@ -38,6 +38,7 @@ answer-runtime audit (``docs/audit/answer-runtime.md``): c5afea2 (PR 1, 2, 4 and
 7, and round 2), 8ec66fa (RUNTIME-14), d32e21d (RUNTIME-16), daae238
 (RUNTIME-17 and 18), 10b65b2 (a blank or hex Starting Value is none, as
 api-v2 reads it: RUNTIME-18) and f050524 (RUNTIME-21). The Not Equals groups
-in ``rules`` are geodit-ui 2f0245d (2026-12-17). When the web runtime changes,
-port the change here too; the unit tests carry the web's own test cases.
+in ``rules`` are geodit-ui 2f0245d, and its reading of a null rule value as
+none b46fc83 (both 2026-12-17). When the web runtime changes, port the change
+here too; the unit tests carry the web's own test cases.
 """

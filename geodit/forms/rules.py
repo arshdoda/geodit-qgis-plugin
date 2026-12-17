@@ -35,7 +35,7 @@ from .answers import (
     js_string_of,
     tab_key,
 )
-from .jsnum import js_number, js_number_of_null
+from .jsnum import js_number
 from .model import Form, Page, QType, Question, Rule, RuleThen
 from .timezone import normalize_wall_clock, wall_clock_key
 
@@ -80,8 +80,8 @@ def _num(value: Any) -> float:
 
 
 class _Undefined:
-    """A condition key that is absent — JavaScript ``undefined``, as opposed to a
-    JSON ``null`` (which ``String()`` spells "null" and ``Number()`` reads as 0)."""
+    """A condition value that is absent or JSON ``null``: JavaScript
+    ``undefined``, no value, so every operator that needs one is unmet."""
 
     def __repr__(self) -> str:  # pragma: no cover - debugging aid
         return "undefined"
@@ -91,7 +91,11 @@ UNDEFINED: Any = _Undefined()
 
 
 def _bound(condition: Mapping[str, Any], key: str) -> Any:
-    return condition[key] if key in condition else UNDEFINED
+    """``condition[key] ?? undefined``: a stored null is no value, as on Android
+    (web b46fc83). Read as ``String(null)`` / ``Number(null)``, "Not Equals" with
+    no value was met by every answer and ``> null`` meant ``> 0``."""
+    value = condition.get(key)
+    return UNDEFINED if value is None else value
 
 
 def _keys(page_keys_by_page_id: Mapping[int, List[int]], page_id: Optional[int]) -> List[int]:
@@ -114,7 +118,7 @@ def _compare(left: float, right: float, op: int) -> bool:
 
 def _compare_numeric(left: Any, right_raw: Any, op: int) -> bool:
     left_num = coerce_numeric(left)
-    right_num = js_number_of_null(right_raw) if right_raw is not UNDEFINED else math.nan
+    right_num = js_number(right_raw) if right_raw is not UNDEFINED else math.nan
     if left_num is None or not math.isfinite(right_num):
         return False
     return _compare(left_num, right_num, op)
@@ -198,8 +202,8 @@ def evaluate_condition(question: Optional[Question], condition: Mapping[str, Any
                 return False
             return start_ms <= left_ms <= end_ms
         left_num = coerce_numeric(answer)
-        start = js_number_of_null(cond_s) if cond_s is not UNDEFINED else math.nan
-        end = js_number_of_null(cond_e) if cond_e is not UNDEFINED else math.nan
+        start = js_number(cond_s) if cond_s is not UNDEFINED else math.nan
+        end = js_number(cond_e) if cond_e is not UNDEFINED else math.nan
         if left_num is None or not math.isfinite(start) or not math.isfinite(end):
             return False
         return start <= left_num <= end
