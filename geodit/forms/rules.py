@@ -1,12 +1,14 @@
 """The rules engine: IF / FOR / AT_LEAST / UNIQUE.
 
 Port of geodit-ui ``utils/evaluateRules.ts`` (canonical cross-platform spec:
-geodit-ui ``docs/rules-engine.md``) and ``utils/author-hidden.ts``.
+geodit-ui ``docs/forms/rules-engine.md``) and ``utils/author-hidden.ts``.
 
 * IF rules show / hide pages, questions and options through a fixed point
   (at most 20 passes): a trigger hidden on the tab being evaluated reads as
   empty, and per target the rules whose condition holds win over the fallback
   of the ones that don't (last write wins within each tier, in position order).
+  Not Equals rules on one trigger that do one thing to one target act as one
+  rule, met while the answer is none of their values.
 * FOR rules make pages repeatable (one tab per entry).
 * AT_LEAST and UNIQUE are validation rules checked on save.
 
@@ -34,7 +36,7 @@ from .answers import (
     tab_key,
 )
 from .jsnum import js_number, js_number_of_null
-from .model import Form, Page, QType, Question, Rule
+from .model import Form, Page, QType, Question, Rule, RuleThen
 from .timezone import normalize_wall_clock, wall_clock_key
 
 RULE_TYPE_IF = 1
@@ -216,6 +218,45 @@ def compute_for_page_ids(rules: Iterable[Rule]) -> Set[int]:
     return out
 
 
+def _then_visibility(action: RuleThen) -> int:
+    visibility = _num(action.then_visibility)
+    return int(visibility) if math.isfinite(visibility) else 0
+
+
+# (trigger, then_type, then_id, then_visibility)
+_GroupKey = Tuple[int, float, int, int]
+
+
+def _not_equals_group_key(rule: Rule, action: RuleThen) -> Optional[_GroupKey]:
+    """Where a Not Equals rule's action sits among the groups: its trigger, the
+    action's target and the action itself. None for any other operator, and for
+    a rule without a value yet — never met, it would sink the whole group."""
+    condition = rule.condition
+    if not condition or _num(condition.get("operator")) != OP_NOT_EQUALS:
+        return None
+    value = condition.get("cond_val_s")
+    if value is None or js_string_of(value) == "":
+        return None
+    return (int(rule.ques_id), _num(action.then_type), action.then_id, _then_visibility(action))  # type: ignore[arg-type]
+
+
+def _build_not_equals_groups(if_rules: List[Rule]) -> Dict[_GroupKey, List[Mapping[str, Any]]]:
+    """Not Equals rules with one trigger, doing one thing to one target, act as
+    ONE rule: "the answer is none of these values". Taken one by one, "Property
+    Use Not Equals Vacant Plot → Show" and "… Not Equals Agriculture → Show" are
+    each met by the other's value, and a met rule beats one that isn't, so
+    together they always showed their target. Grouping only ever touches that
+    always-met case: one Not Equals rule beside Equals rules or another trigger
+    keeps its "any rule met shows it" reading."""
+    groups: Dict[_GroupKey, List[Mapping[str, Any]]] = {}
+    for rule in if_rules:
+        for action in rule.then_list:
+            key = _not_equals_group_key(rule, action)
+            if key is not None:
+                groups.setdefault(key, []).append(rule.condition or {})
+    return groups
+
+
 def _trigger_answer_at(
     trigger_id: int,
     page_key: int,
@@ -268,6 +309,8 @@ def evaluate_rules(
         key=lambda r: r.position,
     )
 
+    not_equals_groups = _build_not_equals_groups(if_rules)
+
     prev_pages: Set[int] = set()
     prev_ques: Dict[TabKey, Set[int]] = {}
     prev_options: Dict[TabKey, Dict[int, Set[int]]] = {}
@@ -275,7 +318,10 @@ def evaluate_rules(
     for _ in range(MAX_FIXED_POINT_ITERATIONS):
         # Two tiers per target: a rule ASSERTS a visibility only while its
         # condition is true; a false condition contributes a FALLBACK used only
-        # when no rule on that target fires.
+        # when no rule on that target fires. A Not Equals group
+        # (`_build_not_equals_groups`) is met only when every rule in it is; its
+        # members then all write the same result, so the group lands at its last
+        # member's position.
         page_asserted: Dict[int, int] = {}
         page_fallback: Dict[int, int] = {}
         tab_asserted: Dict[Tuple[int, int, int], int] = {}
@@ -290,11 +336,14 @@ def evaluate_rules(
 
             for action in rule.then_list:
                 then_type = _num(action.then_type)
-                then_vis = int(_num(action.then_visibility)) if math.isfinite(_num(action.then_visibility)) else 0
+                then_vis = _then_visibility(action)
+                group_key = _not_equals_group_key(rule, action)
+                group = not_equals_groups.get(group_key, []) if group_key is not None else []
+                conditions = group if len(group) > 1 else [condition]
                 if then_type == THEN_TYPE_PAGE:
                     # Page-level rules are global: the trigger is read at page key 1.
                     ans = _trigger_answer_at(trigger_id, 1, answers, prev_ques, trigger_page)
-                    cond = evaluate_condition(trigger_q, condition, ans)
+                    cond = all(evaluate_condition(trigger_q, c, ans) for c in conditions)
                     (page_asserted if cond else page_fallback)[action.then_id] = then_vis if cond else _flip(then_vis)
                     continue
                 if then_type not in (THEN_TYPE_QUESTION, THEN_TYPE_OPTION):
@@ -311,7 +360,7 @@ def evaluate_rules(
                 for k in _keys(page_keys_by_page_id, target_page):
                     k_eval = k if trigger_is_for else 1
                     ans = _trigger_answer_at(trigger_id, k_eval, answers, prev_ques, trigger_page)
-                    cond = evaluate_condition(trigger_q, condition, ans)
+                    cond = all(evaluate_condition(trigger_q, c, ans) for c in conditions)
                     key = (int(then_type), action.then_id, k)
                     (tab_asserted if cond else tab_fallback)[key] = then_vis if cond else _flip(then_vis)
 
